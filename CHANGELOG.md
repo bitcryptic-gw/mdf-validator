@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **`--header "Name: value"`** — send a header on every request the validator
+  makes: the capability document, `/llms.txt`, the free-content probe,
+  discovery and each 402 probe. Repeatable. This is what a staging gate needs to
+  validate a build before it becomes the live upstream: the gate header has to
+  travel on the same-origin links the validator follows, not only the first
+  request. Values are validated (RFC 9110 field-name token; CR, LF and NUL
+  refused), and extras merge last so an operator can override a default. `Accept`
+  is deliberately overridable but doing so changes what the MDF checks see.
+  Covered by `src/request.test.ts` and an end-to-end assertion that the header
+  reaches every request family.
+
 ## [0.3.0] — 2026-11-11
 
 Spec 0.3.1 support (Vikunja #69). 0.3.1 only loosens the schema — a

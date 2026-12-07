@@ -53,6 +53,10 @@ mdf-validate --paid-response capture.json https://example.com
 # Validate a local mdf.json against the live site, without publishing it first
 mdf-validate --mdf-json ./draft-mdf.json https://prooflines.org
 
+# Send a header on every request (repeatable) — e.g. a staging gate that routes
+# a pre-prod conformance run to a specific upstream
+mdf-validate --check-headers --header "X-Gate: preflight-v1" https://example.com
+
 # Be polite when probing someone else's site
 mdf-validate --check-headers --delay 2000 https://prooflines.org
 
@@ -62,6 +66,13 @@ mdf-validate --json https://mdf-demo.bitcryptic.com
 # Custom timeout (ms)
 mdf-validate --timeout 5000 https://mdf-demo.bitcryptic.com
 ```
+
+`--header` applies to **every** request the validator makes: the capability
+document, `/llms.txt`, the free-content probe, discovery, and each 402 probe.
+That is what makes a same-origin gate work — the header has to be on the
+followed links too, not just the first request. It merges last, so it can
+override a default; overriding `Accept` changes what the MDF header and 402
+checks see, so do that deliberately.
 
 ---
 

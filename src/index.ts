@@ -22,6 +22,7 @@ import { formatText, formatJson } from "./output.ts";
 import type { ValidationResult } from "./result.ts";
 import { applyMdfSignals, dedupeSignals } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
+import { parseHeaderArg, setExtraHeaders, type ExtraHeader } from "./request.ts";
 
 export type { ValidationResult } from "./result.ts";
 
@@ -51,6 +52,10 @@ Options:
                          { "url": "...", "status": 200,
                            "headers": { "payment-response": "<base64>" },
                            "paymentRequired": { ...optional 402 body... } }
+  --header "Name: value" Send this header on every request the validator makes.
+                         Repeatable. A staging gate that routes on a header
+                         needs it on pages, /llms.txt, /mdf.json, discovery and
+                         402 probes alike.
   --json                 Output results as JSON (for machine consumption)
   --delay <ms>           Minimum gap between 402 probes (default: 0; use 2000
                          when probing someone else's site)
@@ -76,6 +81,7 @@ interface Args {
   paidResponse: string | null;
   mdfJson: string | null;
   delayMs: number;
+  headers: ExtraHeader[];
 }
 
 function parseArgs(args: string[]): Args {
@@ -88,6 +94,7 @@ function parseArgs(args: string[]): Args {
     paidResponse: null,
     mdfJson: null,
     delayMs: 0,
+    headers: [],
   };
 
   for (let i = 0; i < args.length; i++) {
@@ -156,6 +163,20 @@ function parseArgs(args: string[]): Args {
       out.timeout = parsed;
       continue;
     }
+    if (arg === "--header") {
+      const next = args[++i];
+      if (!next) {
+        console.error('--header needs "Name: value"');
+        process.exit(1);
+      }
+      try {
+        out.headers.push(parseHeaderArg(next));
+      } catch (err) {
+        console.error(`--header: ${(err as Error).message}`);
+        process.exit(1);
+      }
+      continue;
+    }
     if (arg.startsWith("--")) {
       console.error(`Unknown option: ${arg}`);
       process.exit(1);
@@ -201,6 +222,7 @@ async function main() {
     paidResponse,
     mdfJson,
     delayMs,
+    headers,
   } = parseArgs(args);
 
   if (!url) {
@@ -208,6 +230,9 @@ async function main() {
     usage();
     process.exit(1);
   }
+
+  // Before any fetch: every request the run makes carries these.
+  setExtraHeaders(headers);
 
   let baseUrl: string;
   try {
