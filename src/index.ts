@@ -23,10 +23,9 @@ import type { ValidationResult } from "./result.ts";
 import { applyMdfSignals, dedupeSignals } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
 import { parseHeaderArg, setExtraHeaders, type ExtraHeader } from "./request.ts";
+import { VERSION } from "./version.ts";
 
 export type { ValidationResult } from "./result.ts";
-
-const VERSION = "0.3.0";
 
 function usage() {
   console.log(`

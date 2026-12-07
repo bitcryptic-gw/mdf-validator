@@ -15,6 +15,12 @@
   Covered by `src/request.test.ts` and an end-to-end assertion that the header
   reaches every request family.
 
+### Fixed
+
+- **The User-Agent reports the real version.** It still said
+  `mdf-validator/0.2.0` after the 0.3.0 release because the string was a second
+  literal. `--version` and the UA now both read `src/version.ts`.
+
 ## [0.3.0] — 2026-11-11
 
 Spec 0.3.1 support (Vikunja #69). 0.3.1 only loosens the schema — a
