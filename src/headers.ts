@@ -19,6 +19,7 @@ import type { ProbeTarget } from "./discovery.ts";
 import { evaluate402Response } from "./evaluate.ts";
 import { DEFAULT_MAX_PROBES, parseLlmsEntries } from "./discovery.ts";
 import { USER_AGENT } from "./user-agent.ts";
+import { withRequestHeaders } from "./request.ts";
 import { extensionSignal, headerSignal, llmsSignal } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
 
@@ -43,7 +44,7 @@ async function fetchText(url: string, timeout: number): Promise<string | null> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(url, { headers: { "User-Agent": USER_AGENT }, signal: controller.signal });
+    const res = await fetch(url, { headers: withRequestHeaders({ "User-Agent": USER_AGENT }), signal: controller.signal });
     clearTimeout(timer);
     if (!res.ok) return null;
     return await res.text();
@@ -64,7 +65,7 @@ async function probeHeaderSignal(url: string, timeout: number): Promise<MdfSigna
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     const res = await fetch(url, {
-      headers: { Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT },
+      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -170,7 +171,7 @@ async function probeFreeUrl(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     res = await fetch(url, {
-      headers: { Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT },
+      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
       signal: controller.signal,
     });
     clearTimeout(timer);
@@ -219,7 +220,7 @@ async function probePricedUrl(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     res = await fetch(target.url, {
-      headers: { Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT },
+      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
       signal: controller.signal,
     });
     clearTimeout(timer);

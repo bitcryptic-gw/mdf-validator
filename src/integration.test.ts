@@ -22,6 +22,9 @@ import type { MdfSignal } from "./mdf-signal.ts";
 const servers: Array<{ stop: (force?: boolean) => void }> = [];
 afterAll(() => servers.forEach((s) => s.stop(true)));
 
+/** Every request the test server saw, as `<path>|<x-gate header>`. Reset per test. */
+const seen: string[] = [];
+
 interface Config {
   /** /mdf.json response. */
   mdf: "missing" | "html" | "valid";
@@ -53,6 +56,7 @@ function startServer(config: Config) {
     fetch(req) {
       const url = new URL(req.url);
       const base = `http://127.0.0.1:${server.port}`;
+      seen.push(`${url.pathname}|${req.headers.get("x-gate") ?? ""}`);
 
       const body: Record<string, unknown> = {
         x402Version: 2,
@@ -285,6 +289,30 @@ test("--mdf-json feeds the live accept[] agreement check", async () => {
   const cli = await runCli(base, ["--mdf-json", file]);
   expect(cli.code).not.toBe(0);
   expect(cli.out).toContain("offered in accepts[] but not declared");
+});
+
+// ---------------------------------------------------------------------------
+// --header: a staging gate needs it on every request
+// ---------------------------------------------------------------------------
+
+test("--header reaches /mdf.json, /llms.txt, discovery and the 402 probe alike", async () => {
+  seen.length = 0;
+  const base = startServer({ mdf: "valid", withVersion: true, extensionMdf: true });
+  const cli = await runCli(base, ["--header", "X-Gate: preflight-v1"]);
+  expect(cli.code).toBe(0);
+
+  const paths = new Set(seen.map((s) => s.split("|")[0]!));
+  // The four fetch families: capability doc, llms index, free page, priced URL.
+  expect([...paths]).toEqual(expect.arrayContaining(["/mdf.json", "/llms.txt", "/free", "/paid"]));
+  // And no request anywhere in the run went out without it.
+  const missing = seen.filter((s) => !s.endsWith("|preflight-v1"));
+  expect(missing).toEqual([]);
+});
+
+test("--header refuses a malformed value before any request", async () => {
+  const cli = await runCliRaw(["--header", "NoColon", "https://example.invalid"]);
+  expect(cli.code).not.toBe(0);
+  expect(cli.out).toContain("--header");
 });
 
 // ---------------------------------------------------------------------------
