@@ -78,22 +78,19 @@ checks see, so do that deliberately.
 
 ## Output
 
-**Passing site:**
+**Passing site** (`mdf-validate https://mdf-demo.bitcryptic.com`):
 ```
-✅ https://mdf-demo.bitcryptic.com/mdf.json — valid (MDF v1.0)
-✅ https://mdf-demo.bitcryptic.com/llms.txt — reachable
-✅ https://mdf-demo.bitcryptic.com/ Content-Type — text/markdown ✓
-✅ https://mdf-demo.bitcryptic.com/ x-mdf-version — 1
-✅ https://mdf-demo.bitcryptic.com/ x-mdf-price — (not present — optional for free content)
+✅ https://mdf-demo.bitcryptic.com/mdf.json — valid (MDF v0.3.1)
+✅ https://mdf-demo.bitcryptic.com/mdf.json (version) — declares MDF 0.3.1 — checked as 0.3.x
 
-5/5 checks passed
+2/2 checks passed
 ```
 
 **Failing site:**
 ```
-❌ https://example.com/mdf.json — schema validation failed
-   /pricing/default: must have required property 'amount'
-   /pricing/sections/~1premium~1**/amount: must match pattern "^\\d+(\\.\\d+)?$"
+❌ https://example.com/mdf.json — schema validation failed (checked against MDF 0.x)
+   /pricing/default: must have required property 'rails'
+   /pricing/sections/~1premium~1**/rails/0/amount: must match pattern "^[1-9][0-9]*$"
 ⚠️  https://example.com/llms.txt — not reachable (404)
 
 0 passed, 1 failed, 1 warnings
@@ -197,17 +194,6 @@ severity rules.
 | `PAYMENT-RESPONSE` present and conformant on a captured paid 200 | `--paid-response` |
 
 Warnings never fail a run.
-
-## What it checks
-
-| Check | Always | --check-headers |
-|-------|--------|-----------------|
-| `/mdf.json` fetchable | ✅ | ✅ |
-| `/mdf.json` valid JSON | ✅ | ✅ |
-| Schema validation (required fields, types, patterns) | ✅ | ✅ |
-| `/llms.txt` reachable | ✅ | ✅ |
-| Free content URL returns `text/markdown` | — | ✅ |
-| `X-MDF-Version` header present | — | ✅ |
 
 ---
 
