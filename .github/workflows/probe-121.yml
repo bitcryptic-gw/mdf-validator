@@ -1,0 +1,122 @@
+name: probe-121 Happy Eyeballs reachability
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/probe-121.yml'
+      - '.github/probe-121.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: node-${{ matrix.node }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: ['20', '22', '24', '26']
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Checkout runtime versions
+        run: |
+          node --version
+          echo "run_id=${GITHUB_RUN_ID} run_attempt=${GITHUB_RUN_ATTEMPT} job=${{ matrix.os }}/node-${{ matrix.node }}"
+
+      - name: Vantage (IPv4, IPv6 availability, region)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          V4="$(curl -4 -s --max-time 10 https://api.ipify.org || echo unknown)"
+          V6="$(curl -6 -s --max-time 5 https://api6.ipify.org || echo none)"
+          GEO="$(curl -s --max-time 10 https://ipinfo.io/json | jq -r '[.city // "unknown", .region // "unknown", .country // "unknown"] | @tsv' || echo -e "unknown\tunknown\tunknown")"
+          echo "VANTAGE ipv4=${V4} ipv6=${V6} city_region_country=${GEO}" | tee results/vantage.txt
+          {
+            echo "ipv4=${V4}"
+            echo "ipv6=${V6}"
+            echo "geo=${GEO}"
+          } >> results/vantage.txt
+
+      - name: IPv4 TCP connect time to mdf-demo.bitcryptic.com:443 (10 samples)
+        shell: bash
+        run: |
+          set -euo pipefail
+          samples=()
+          for i in $(seq 1 10); do
+            t="$(curl -4 -s --max-time 10 -o /dev/null -w '%{time_connect}' https://mdf-demo.bitcryptic.com:443 || echo "")"
+            samples+=("$t")
+            echo "sample $i: $t"
+            sleep 0.2
+          done
+          printf '%s\n' "${samples[@]}" | grep -E '^[0-9.]+$' | sort -n > results/connect_samples.txt || true
+          count="$(wc -l < results/connect_samples.txt | tr -d ' ')"
+          if [ "$count" -gt 0 ]; then
+            median="$(awk '{a[NR]=$1} END {if (NR%2==1) print a[(NR+1)/2]; else print (a[NR/2]+a[NR/2+1])/2}' results/connect_samples.txt)"
+            max="$(tail -1 results/connect_samples.txt)"
+            echo "CONNECT_STATS n=${count} median=${median}s max=${max}s" | tee results/connect_stats.txt
+          else
+            echo "CONNECT_STATS n=0 median=unknown max=unknown" | tee results/connect_stats.txt
+          fi
+
+      - name: Probe default mode
+        env:
+          PROBE_MODE: default
+          PROBE_OUT: results/probe-default.json
+        run: node .github/probe-121.mjs
+
+      - name: Probe longer timeout (2000 ms)
+        env:
+          PROBE_MODE: timeout-2000
+          PROBE_OUT: results/probe-timeout-2000.json
+        run: node --network-family-autoselection-attempt-timeout=2000 .github/probe-121.mjs
+
+      - name: Probe autoselection off
+        env:
+          PROBE_MODE: autoselect-off
+          PROBE_OUT: results/probe-autoselect-off.json
+        run: node --no-network-family-autoselection .github/probe-121.mjs
+
+      - name: Composite summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "=== node ${{ matrix.node }} on ${{ matrix.os }} ==="
+            cat results/vantage.txt 2>/dev/null || true
+            cat results/connect_stats.txt 2>/dev/null || true
+            for f in results/probe-default.json results/probe-timeout-2000.json results/probe-autoselect-off.json; do
+              [ -f "$f" ] || continue
+              echo "--- $f"
+              jq -r '.meta | "node=\(.node) mode=\(.mode) execArgv=\(.execArgv|join(" ")) autoSelectFamily=\(.detected.autoSelectFamily) attemptTimeout=\(.detected.attemptTimeout)"' "$f"
+              jq -r '.results | to_entries[] | "\(.value.summary.total)\t\(.value.summary.ok)\t\(.value.summary.failed)\t\(.value.summary.failure_rate)\t\(.value.summary.p50_ms)\t\(.value.summary.max_ms)\t\(.value.summary.error_codes|tojson)\t\(.value.summary.inner_error_codes|tojson)\t\(.key)"' "$f"
+            done
+          } | tee results/summary.txt
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-121-node-${{ matrix.node }}-${{ matrix.os }}
+          path: results/
+          if-no-files-found: warn
+
+      - name: Fail visible if runner has IPv6 (spoils the test)
+        if: always()
+        shell: bash
+        run: |
+          if grep -q '^ipv6=none$' results/vantage.txt; then
+            echo "IPv6 unavailable on runner (expected for this probe)"
+          elif [ -f results/vantage.txt ]; then
+            echo "WARNING: runner has working IPv6 — result is not a clean IPv4-only vantage"
+            exit 1
+          fi
