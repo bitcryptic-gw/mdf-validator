@@ -5,7 +5,7 @@ CLI tool to validate MDF (Markdown First) site compliance.
 Fetches `/mdf.json` from a site, validates it against the MDF schema, checks `/llms.txt` reachability, and optionally verifies that content URLs respond with correct MDF headers.
 
 **Spec:** https://github.com/bitcryptic-gw/mdf (0.3.1 / x402 v2)  
-**Status:** v0.3.0 — spec 0.3.0–0.3.1: per-rail x402 v2 checks, `PAYMENT-REQUIRED`, v1 tolerance, presence-based one-to-one check, `--mdf-json`
+**Status:** v0.3.1 — spec 0.3.0–0.3.1: per-rail x402 v2 checks, `PAYMENT-REQUIRED`, v1 tolerance, presence-based one-to-one check, `--mdf-json`, `--header`, `--max-probes`, ordered free-content probing and tighter priced-URL discovery
 
 ---
 
@@ -57,8 +57,8 @@ mdf-validate --mdf-json ./draft-mdf.json https://prooflines.org
 # a pre-prod conformance run to a specific upstream
 mdf-validate --check-headers --header "X-Gate: preflight-v1" https://example.com
 
-# Be polite when probing someone else's site
-mdf-validate --check-headers --delay 2000 https://prooflines.org
+# Be polite when probing someone else's site (cap the 402 probes, space requests)
+mdf-validate --check-headers --max-probes 3 --delay 2000 https://example.org
 
 # Machine-readable JSON output
 mdf-validate --json https://mdf-demo.bitcryptic.com
@@ -68,11 +68,38 @@ mdf-validate --timeout 5000 https://mdf-demo.bitcryptic.com
 ```
 
 `--header` applies to **every** request the validator makes: the capability
-document, `/llms.txt`, the free-content probe, discovery, and each 402 probe.
+document, `/llms.txt`, each free-content attempt, discovery, and each 402 probe.
 That is what makes a same-origin gate work — the header has to be on the
 followed links too, not just the first request. It merges last, so it can
 override a default; overriding `Accept` changes what the MDF header and 402
 checks see, so do that deliberately.
+
+---
+
+## Probing someone else's site
+
+Be a polite guest: cap the 402 probes, space requests out, and identify your
+run if you are doing an interop check. No payment is ever made by the validator.
+
+```bash
+MDF_VALIDATOR_UA="mdf-validator-interop/74 (+https://github.com/bitcryptic-gw/mdf)" \
+  mdf-validate --check-headers --max-probes 3 --delay 2000 https://example.org
+```
+
+Worst-case request count for one `--check-headers` run:
+
+- with a parsed `/mdf.json`: `/mdf.json` (1) + `/llms.txt` (1) + up to 3
+  free-content attempts + `/.well-known/x402` (1) + the 402 cap = **6 + cap**
+  (16 at the default cap of 10; 15 with `--mdf-json`, which skips the
+  `/mdf.json` fetch);
+- with no parsed `/mdf.json`: 1 attempt at `/mdf.json` + `/llms.txt` (1) + 1
+  root signal request + 0 free-content attempts (there is no free pricing map
+  to pick from) + `/.well-known/x402` (1) + the 402 cap = **4 + cap** (14 at the
+  default).
+
+`--max-probes 3 --delay 2000` therefore makes at most 9 requests with a parsed
+`/mdf.json` (or 7 without one), with each request starting at least 2 seconds
+after the previous request starts.
 
 ---
 
@@ -127,11 +154,32 @@ de-duplicated by path:
    a non-MDF x402 publisher actually serves, and it is why the 402 checks work
    on a site with no `/mdf.json`.
 3. `/mdf.json` pricing — sections whose `rails` are non-empty, matched against
-   real `/llms.txt` URLs.
-4. `/llms.txt` — entries whose trailing note says 402/x402/paid.
+   real `/llms.txt` URLs. A parsed but schema-invalid document still feeds this
+   source, but is not authoritative for anything else.
+4. `/llms.txt` notes — only when there is neither a schema-valid `/mdf.json`
+   nor a `/.well-known/x402` that lists resources, and only as a guess. Link
+   targets and URLs are stripped before matching; only a standalone `402`
+   token, the words `paid`/`priced`, or `x402` with an amount and unit (such as
+   `0.003 USDC`, `$0.01` or `1 sat`) count. "now on x402 v2 with Lightning and
+   USDC" is not a price.
 
-At most 10 URLs are probed per run (`--max-probes` is not exposed; the cap is a
-constant). `--delay <ms>` spaces the probes; use 2000 on third-party sites.
+At most 10 URLs are probed per run by default; `--max-probes <n>` sets a cap
+from 1 to 100 (whole numbers only) and implies `--check-headers`.
+`--priced-url` targets count towards the cap and come first. When the cap cuts
+the list, the notice is a warning by default and `info` when `--max-probes` was
+given explicitly. `--delay <ms>` sets a minimum gap between the starts of any
+two consecutive requests in a run — `/mdf.json`, `/llms.txt`, the root signal
+request, each free-content attempt, `/.well-known/x402` and each 402 probe; use
+2000 on third-party sites.
+
+A 200 on a URL treated as priced is a failure when the operator asserted it
+(`--priced-url`), when `/mdf.json` priced it, or when `/.well-known/x402` lists
+it and no valid `/mdf.json` declares it free. It is a warning when the only
+evidence is an `/llms.txt` note (inferred, not declared), or when a valid
+`/mdf.json` declares the path free and contradicts `/.well-known/x402`; the
+message names both documents.
+
+## The `/mdf.json` check
 
 The `/mdf.json` check is **not** a gate. The x402 checks run whether or not it
 parses, and a 200 that is not JSON says so explicitly, including the "served as
@@ -143,6 +191,34 @@ publishers are not MDF sites, and they should not fail for it. It is an error
 when the site signals MDF elsewhere: any response carries `X-MDF-Version`,
 `/llms.txt` references `mdf.json`, or a 402 carries `extensions.mdf`. The
 message names the signal that triggered the upgrade.
+
+## How the free-content probe works
+
+The probe builds an ordered candidate list: free `/llms.txt` entries in file
+order, then `/` if it is free and not already listed. Metadata paths and paths
+ending in a non-page extension (`.json`, `.jsonl`, `.xml`, `.txt`, `.pdf`,
+`.zip`, images, audio, video, ...) are dropped. Entries whose title or note
+(not URL) contains the whole word `JSON` or `API` move to the back of the list
+rather than being dropped, because an "API guide" can be a normal page. At most
+3 candidates are tried; like every request in the run, they are paced by
+`--delay`.
+
+For each response:
+
+| response | action |
+|---|---|
+| 200, `text/markdown` | `X-MDF-Version` present passes, missing fails. Stop |
+| 200, `text/html`, `Vary` includes `Accept` | `fail`: claims to negotiate markdown but served HTML. Stop |
+| 200, `text/html`, `Vary` does not include `Accept` | No markdown variant for this URL, as the spec allows. Try the next |
+| 200, any other media type | Not a page. Try the next |
+| not 200, or a network error | Inconclusive. Try the next |
+
+`Vary` is parsed as a comma-separated, case-insensitive token list;
+`Accept-Encoding` is not `Accept` and `*` does not count. Media types are
+compared case-insensitively with parameters ignored. If no candidate returns
+markdown, one warning lists every URL tried and why it was passed over
+("couldn't confirm markdown negotiation") rather than reporting a pass. If
+there are no candidates at all, the "skipped" warning stays.
 
 ---
 
@@ -181,7 +257,7 @@ severity rules.
 |-------|-------|
 | `/mdf.json` present, JSON, valid against the schema for the version it declares | always |
 | `/llms.txt` reachable | `--check-headers` |
-| Free content URL returns `text/markdown`, `X-MDF-Version` present | `--check-headers` |
+| Up to 3 free-content candidates tried in order; `text/markdown` with `X-MDF-Version` passes, HTML claiming `Vary: Accept` fails, no negotiated markdown is one warning | `--check-headers` |
 | 402 body is a valid x402 v2 `PaymentRequired` (closed root, open `accepts[]`, open `extensions`) | `--check-headers` / `--priced-url` |
 | `PAYMENT-REQUIRED` decodes, validates, and agrees with the body field for field | same |
 | Each rail: known scheme+network fully checked; unknown scheme/network warns per rail and never fails the offer | same |

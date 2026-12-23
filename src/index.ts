@@ -22,7 +22,13 @@ import { formatText, formatJson } from "./output.ts";
 import type { ValidationResult } from "./result.ts";
 import { applyMdfSignals, dedupeSignals } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
-import { parseHeaderArg, setExtraHeaders, type ExtraHeader } from "./request.ts";
+import {
+  parseHeaderArg,
+  setExtraHeaders,
+  setRequestDelay,
+  type ExtraHeader,
+} from "./request.ts";
+import { DEFAULT_MAX_PROBES, MAX_PROBES_LIMIT } from "./discovery.ts";
 import { VERSION } from "./version.ts";
 
 export type { ValidationResult } from "./result.ts";
@@ -37,16 +43,19 @@ Usage:
   mdf-validate [options] <url>
 
 Options:
-  --check-headers        Probe /llms.txt, free-content headers, and every
-                         discoverable priced URL (mdf.json pricing, /llms.txt
-                         notes, /.well-known/x402). Runs even if /mdf.json is
-                         missing or invalid.
+  --check-headers        Probe /llms.txt, free-content headers (up to 3
+                         candidates), and every discoverable priced URL
+                         (mdf.json pricing, /llms.txt notes, /.well-known/x402).
+                         Runs even if /mdf.json is missing or invalid.
   --mdf-json <path>      Validate a local mdf.json against the live site, in
                          place of fetching /mdf.json. Its schema result is
                          reported the same way, and it is used for the
                          accepts[]-vs-declaration and token-access checks.
   --priced-url <url>     Probe this URL for a 402. Repeatable. Implies
                          --check-headers.
+  --max-probes <n>       Cap 402 probes at a whole number from 1 to 100
+                         (default: 10). --priced-url targets count towards it
+                         and come first. Implies --check-headers.
   --paid-response <file> Check a captured paid 200. The file is JSON:
                          { "url": "...", "status": 200,
                            "headers": { "payment-response": "<base64>" },
@@ -56,8 +65,11 @@ Options:
                          needs it on pages, /llms.txt, /mdf.json, discovery and
                          402 probes alike.
   --json                 Output results as JSON (for machine consumption)
-  --delay <ms>           Minimum gap between 402 probes (default: 0; use 2000
-                         when probing someone else's site)
+  --delay <ms>           Minimum gap between the starts of any two consecutive
+                         requests in the run, including /mdf.json, /llms.txt,
+                         free-content attempts, discovery and 402 probes
+                         (default: 0; use 2000 when probing someone else's
+                         site)
   --timeout <ms>         Request timeout in milliseconds (default: 10000)
   --help                 Show this help message
   --version              Show version
@@ -67,6 +79,7 @@ Exit code is 1 when any check fails at error level. Warnings do not fail.
 Examples:
   mdf-validate https://mdf-demo.bitcryptic.com
   mdf-validate --check-headers https://prooflines.org
+  mdf-validate --check-headers --max-probes 3 --delay 2000 https://prooflines.org
   mdf-validate --priced-url https://example.com/premium https://example.com
 `.trim());
 }
@@ -80,6 +93,8 @@ interface Args {
   paidResponse: string | null;
   mdfJson: string | null;
   delayMs: number;
+  maxProbes: number;
+  maxProbesExplicit: boolean;
   headers: ExtraHeader[];
 }
 
@@ -93,6 +108,8 @@ function parseArgs(args: string[]): Args {
     paidResponse: null,
     mdfJson: null,
     delayMs: 0,
+    maxProbes: DEFAULT_MAX_PROBES,
+    maxProbesExplicit: false,
     headers: [],
   };
 
@@ -150,6 +167,23 @@ function parseArgs(args: string[]): Args {
         process.exit(1);
       }
       out.delayMs = parsed;
+      continue;
+    }
+    if (arg === "--max-probes") {
+      const next = args[++i];
+      const message = `--max-probes must be a whole number from 1 to ${MAX_PROBES_LIMIT}`;
+      if (next === undefined || !/^\d+$/.test(next)) {
+        console.error(message);
+        process.exit(1);
+      }
+      const parsed = Number(next);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_PROBES_LIMIT) {
+        console.error(message);
+        process.exit(1);
+      }
+      out.maxProbes = parsed;
+      out.maxProbesExplicit = true;
+      out.checkHeaders = true;
       continue;
     }
     if (arg === "--timeout") {
@@ -221,6 +255,8 @@ async function main() {
     paidResponse,
     mdfJson,
     delayMs,
+    maxProbes,
+    maxProbesExplicit,
     headers,
   } = parseArgs(args);
 
@@ -230,8 +266,10 @@ async function main() {
     process.exit(1);
   }
 
-  // Before any fetch: every request the run makes carries these.
+  // Before any fetch: every request the run makes carries these, and --delay
+  // paces the start of every consecutive request in the run.
   setExtraHeaders(headers);
+  setRequestDelay(delayMs);
 
   let baseUrl: string;
   try {
@@ -259,7 +297,9 @@ async function main() {
       ...(await checkHeaders(baseUrl, mdfResult.doc ?? null, timeout, {
         pricedUrls,
         mdfMajor: mdfResult.major,
-        delayMs,
+        mdfDocValid: mdfResult.pass,
+        maxProbes,
+        maxProbesExplicit,
         signalSink: (signal) => signals.push(signal),
       }))
     );

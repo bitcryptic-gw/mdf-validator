@@ -1,6 +1,6 @@
 {
   "name": "mdf-validator",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "CLI validator for MDF (Markdown First) sites",
   "type": "module",
   "bin": {

@@ -5,4 +5,4 @@
  * said 0.2.0 after the 0.3.0 release), which makes a site operator's log show a
  * validator that does not exist.
  */
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";

@@ -17,11 +17,11 @@
  */
 
 import type { ValidationResult } from "./result.ts";
-import { warn } from "./result.ts";
+import { info, warn } from "./result.ts";
 import { matchesPath } from "./glob.ts";
 import { isPriced, priceEntryForPath } from "./mdf.ts";
 import { USER_AGENT } from "./user-agent.ts";
-import { withRequestHeaders } from "./request.ts";
+import { pacedFetch, withRequestHeaders } from "./request.ts";
 
 export interface ProbeTarget {
   url: string;
@@ -31,13 +31,22 @@ export interface ProbeTarget {
 export interface DiscoveryInput {
   baseUrl: string;
   mdfDoc: Record<string, unknown> | null;
+  /**
+   * Whether the parsed document passed schema validation. Only a valid
+   * document is authoritative enough to switch off source 4; an invalid one
+   * still feeds source 3, as it always has.
+   */
+  mdfDocValid?: boolean;
   llmsText: string | null;
   explicit: string[];
   timeout: number;
   maxProbes?: number;
+  /** True when `--max-probes` was given explicitly (cap notice becomes info). */
+  maxProbesExplicit?: boolean;
 }
 
 export const DEFAULT_MAX_PROBES = 10;
+export const MAX_PROBES_LIMIT = 100;
 
 /**
  * Metadata documents are never priced content, even when a site's default
@@ -87,8 +96,33 @@ export function parseLlmsEntries(baseUrl: string, text: string): Array<{ url: st
   return out;
 }
 
+/**
+ * Remove markdown link targets and bare URLs from an /llms.txt line, keeping
+ * link text and prose. A path like `/monad/x402/` lives in the target; testing
+ * it as note text turned a free catalogue page into a "priced" candidate.
+ */
+export function stripUrlsAndLinkTargets(line: string): string {
+  return line
+    .replace(/\[([^\]]*)\]\(\s*[^)]*\s*\)/g, "$1")
+    .replace(/<https?:\/\/[^>]*>/gi, " ")
+    .replace(/https?:\/\/[^\s>)]+/gi, " ");
+}
+
+/** A number with a currency/token unit, e.g. `0.003 USDC`, `$0.01`, `1 sat`. */
+const AMOUNT_WITH_UNIT =
+  /(?:\$\s*\d+(?:\.\d+)?|\b\d+(?:\.\d+)?\s*(?:USDC|USDT|USD|EUR|GBP|AUD|CAD|JPY|sats?|satoshis?|msats?|BTC|ETH|SOL|MON|MATIC|POL|AVAX|DAI|wei|gwei)\b)/i;
+
+/**
+ * Tighter paid-note heuristic. Only a standalone `402` token, the words
+ * `paid`/`priced`, or `x402` alongside an amount with a unit counts. A note
+ * saying "now on x402 v2 with Lightning and USDC" is a protocol description,
+ * not a price.
+ */
 export function llmsNoteSaysPaid(line: string): boolean {
-  return /\b(402|x402|paid)\b/i.test(line);
+  const text = stripUrlsAndLinkTargets(line);
+  if (/\b402\b/.test(text)) return true;
+  if (/\b(?:paid|priced)\b/i.test(text)) return true;
+  return /\bx402\b/i.test(text) && AMOUNT_WITH_UNIT.test(text);
 }
 
 /** Paths an MDF doc declares priced, matched against real llms.txt URLs. */
@@ -145,13 +179,11 @@ export function wellKnownUrls(baseUrl: string, doc: unknown): ProbeTarget[] {
 
 async function fetchJson(url: string, timeout: number): Promise<unknown | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(url, {
-      headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    const res = await pacedFetch(
+      url,
+      { headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }) },
+      timeout
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {
@@ -168,9 +200,11 @@ export async function discoverPricedUrls(
 
   for (const url of input.explicit) collected.push({ url, source: "--priced-url" });
 
+  let wellKnownResources = 0;
   const wellKnown = await fetchJson(`${input.baseUrl}/.well-known/x402`, input.timeout);
   if (wellKnown) {
     const found = wellKnownUrls(input.baseUrl, wellKnown);
+    wellKnownResources = found.length;
     for (const t of found) collected.push(t);
     if (found.length === 0) {
       notes.push(warn(`${input.baseUrl}/.well-known/x402`, "present but lists no resources"));
@@ -185,9 +219,16 @@ export async function discoverPricedUrls(
     for (const t of mdfPricedUrls(input.baseUrl, input.mdfDoc, llmsEntries)) collected.push(t);
   }
 
-  for (const entry of llmsEntries) {
-    if (llmsNoteSaysPaid(entry.line)) {
-      collected.push({ url: entry.url, source: "/llms.txt note" });
+  // Source 4 is a guess from prose. Skip it when there is a better index:
+  // a schema-valid /mdf.json (source 3 covers every priced entry it declares),
+  // or a /.well-known/x402 that actually lists resources. An invalid /mdf.json
+  // keeps its source-3 role but does not switch source 4 off.
+  const mdfAuthoritative = !!(input.mdfDoc && input.mdfDocValid);
+  if (!mdfAuthoritative && wellKnownResources === 0) {
+    for (const entry of llmsEntries) {
+      if (llmsNoteSaysPaid(entry.line)) {
+        collected.push({ url: entry.url, source: "/llms.txt note" });
+      }
     }
   }
 
@@ -206,8 +247,9 @@ export async function discoverPricedUrls(
 
   const targets = [...byPath.values()].slice(0, max);
   if (byPath.size > max) {
+    const note = input.maxProbesExplicit ? info : warn;
     notes.push(
-      warn(
+      note(
         `${input.baseUrl} (402 discovery)`,
         `${byPath.size} priced URLs discovered, probing the first ${max} (cap ${max})`
       )

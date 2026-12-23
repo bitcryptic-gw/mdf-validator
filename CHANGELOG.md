@@ -1,11 +1,11 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.1] — 2026-12-23
 
 ### Added
 
 - **`--header "Name: value"`** — send a header on every request the validator
-  makes: the capability document, `/llms.txt`, the free-content probe,
+  makes: the capability document, `/llms.txt`, each free-content attempt,
   discovery and each 402 probe. Repeatable. This is what a staging gate needs to
   validate a build before it becomes the live upstream: the gate header has to
   travel on the same-origin links the validator follows, not only the first
@@ -14,12 +14,42 @@
   is deliberately overridable but doing so changes what the MDF checks see.
   Covered by `src/request.test.ts` and an end-to-end assertion that the header
   reaches every request family.
+- **`--max-probes <n>`** — cap 402 probes at a whole number from 1 to 100
+  (default 10). `--priced-url` targets count towards the cap and come first.
+  Implies `--check-headers`. An explicit cap reports a cut list at `info`; the
+  default cap stays a `warn`. `--delay` is now a minimum gap between the starts
+  of any two consecutive requests in a run — `/mdf.json`, `/llms.txt`, the root
+  signal request, each free-content attempt, `/.well-known/x402` and each 402
+  probe — measured from request start and applied before the abort timer, with
+  no wait before the first request.
 
 ### Fixed
 
 - **The User-Agent reports the real version.** It still said
   `mdf-validator/0.2.0` after the 0.3.0 release because the string was a second
   literal. `--version` and the UA now both read `src/version.ts`.
+- **A valid `/mdf.json` is authoritative for priced URLs (#84).** `/llms.txt`
+  note discovery is skipped when a schema-valid `/mdf.json` exists or
+  `/.well-known/x402` lists resources; an invalid parsed document keeps its
+  source-3 role but does not switch notes off. The note heuristic strips URLs
+  and markdown link targets and matches only a standalone `402`, the words
+  `paid`/`priced`, or `x402` with an amount and unit. A 200 on a URL from an
+  `/llms.txt` note, or from `/.well-known/x402` when a valid `/mdf.json`
+  declares it free, is now a warning rather than a failure.
+- **Free-content probing uses an ordered candidate list (#74).** Free
+  `/llms.txt` entries (metadata and non-page extensions dropped, JSON/API-titled
+  entries moved to the back) plus `/` when free are tried in order, at most 3
+  of them. A JSON feed is no longer probed as if it were a page. HTML without
+  `Vary: Accept` falls through to the next candidate; HTML with `Vary: Accept`
+  still fails; if nothing negotiates markdown, one warning lists the attempts
+  instead of reporting two errors. **Changed verdict:** a site that serves only
+  HTML without `Vary: Accept` everywhere now gets a warning, not 2 errors.
+  Markdown without `X-MDF-Version` still fails.
+
+### Tests
+
+104 tests (`bun test`), including new end-to-end regressions for #74, #84 and
+#70.
 
 ## [0.3.0] — 2026-11-11
 
