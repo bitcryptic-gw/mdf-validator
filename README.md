@@ -98,7 +98,8 @@ Worst-case request count for one `--check-headers` run:
   default).
 
 `--max-probes 3 --delay 2000` therefore makes at most 9 requests with a parsed
-`/mdf.json` (or 7 without one), spaced at least 2 seconds apart.
+`/mdf.json` (or 7 without one), with each request starting at least 2 seconds
+after the previous request starts.
 
 ---
 
@@ -166,8 +167,10 @@ At most 10 URLs are probed per run by default; `--max-probes <n>` sets a cap
 from 1 to 100 (whole numbers only) and implies `--check-headers`.
 `--priced-url` targets count towards the cap and come first. When the cap cuts
 the list, the notice is a warning by default and `info` when `--max-probes` was
-given explicitly. `--delay <ms>` spaces the probes, including free-content
-attempts; use 2000 on third-party sites.
+given explicitly. `--delay <ms>` sets a minimum gap between the starts of any
+two consecutive requests in a run — `/mdf.json`, `/llms.txt`, the root signal
+request, each free-content attempt, `/.well-known/x402` and each 402 probe; use
+2000 on third-party sites.
 
 A 200 on a URL treated as priced is a failure when the operator asserted it
 (`--priced-url`), when `/mdf.json` priced it, or when `/.well-known/x402` lists
@@ -175,6 +178,19 @@ it and no valid `/mdf.json` declares it free. It is a warning when the only
 evidence is an `/llms.txt` note (inferred, not declared), or when a valid
 `/mdf.json` declares the path free and contradicts `/.well-known/x402`; the
 message names both documents.
+
+## The `/mdf.json` check
+
+The `/mdf.json` check is **not** a gate. The x402 checks run whether or not it
+parses, and a 200 that is not JSON says so explicitly, including the "served as
+text/html" case that means an SPA fallback answered the request.
+
+Its **severity depends on what else the site says**. A missing or unparseable
+`/mdf.json` is a warning when there is no other MDF signal — plenty of x402
+publishers are not MDF sites, and they should not fail for it. It is an error
+when the site signals MDF elsewhere: any response carries `X-MDF-Version`,
+`/llms.txt` references `mdf.json`, or a 402 carries `extensions.mdf`. The
+message names the signal that triggered the upgrade.
 
 ## How the free-content probe works
 
@@ -184,7 +200,8 @@ ending in a non-page extension (`.json`, `.jsonl`, `.xml`, `.txt`, `.pdf`,
 `.zip`, images, audio, video, ...) are dropped. Entries whose title or note
 (not URL) contains the whole word `JSON` or `API` move to the back of the list
 rather than being dropped, because an "API guide" can be a normal page. At most
-3 candidates are tried, with `--delay` between attempts.
+3 candidates are tried; like every request in the run, they are paced by
+`--delay`.
 
 For each response:
 
@@ -202,17 +219,6 @@ compared case-insensitively with parameters ignored. If no candidate returns
 markdown, one warning lists every URL tried and why it was passed over
 ("couldn't confirm markdown negotiation") rather than reporting a pass. If
 there are no candidates at all, the "skipped" warning stays.
-
-The `/mdf.json` check is **not** a gate. The x402 checks run whether or not it
-parses, and a 200 that is not JSON says so explicitly, including the "served as
-text/html" case that means an SPA fallback answered the request.
-
-Its **severity depends on what else the site says**. A missing or unparseable
-`/mdf.json` is a warning when there is no other MDF signal — plenty of x402
-publishers are not MDF sites, and they should not fail for it. It is an error
-when the site signals MDF elsewhere: any response carries `X-MDF-Version`,
-`/llms.txt` references `mdf.json`, or a 402 carries `extensions.mdf`. The
-message names the signal that triggered the upgrade.
 
 ---
 
