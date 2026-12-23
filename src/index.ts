@@ -38,16 +38,19 @@ Usage:
   mdf-validate [options] <url>
 
 Options:
-  --check-headers        Probe /llms.txt, free-content headers, and every
-                         discoverable priced URL (mdf.json pricing, /llms.txt
-                         notes, /.well-known/x402). Runs even if /mdf.json is
-                         missing or invalid.
+  --check-headers        Probe /llms.txt, free-content headers (up to 3
+                         candidates), and every discoverable priced URL
+                         (mdf.json pricing, /llms.txt notes, /.well-known/x402).
+                         Runs even if /mdf.json is missing or invalid.
   --mdf-json <path>      Validate a local mdf.json against the live site, in
                          place of fetching /mdf.json. Its schema result is
                          reported the same way, and it is used for the
                          accepts[]-vs-declaration and token-access checks.
   --priced-url <url>     Probe this URL for a 402. Repeatable. Implies
                          --check-headers.
+  --max-probes <n>       Cap 402 probes at a whole number from 1 to 100
+                         (default: 10). --priced-url targets count towards it
+                         and come first. Implies --check-headers.
   --paid-response <file> Check a captured paid 200. The file is JSON:
                          { "url": "...", "status": 200,
                            "headers": { "payment-response": "<base64>" },
@@ -57,8 +60,9 @@ Options:
                          needs it on pages, /llms.txt, /mdf.json, discovery and
                          402 probes alike.
   --json                 Output results as JSON (for machine consumption)
-  --delay <ms>           Minimum gap between 402 probes (default: 0; use 2000
-                         when probing someone else's site)
+  --delay <ms>           Minimum gap between probes — free-content attempts
+                         and 402 probes (default: 0; use 2000 when probing
+                         someone else's site)
   --timeout <ms>         Request timeout in milliseconds (default: 10000)
   --help                 Show this help message
   --version              Show version
@@ -68,6 +72,7 @@ Exit code is 1 when any check fails at error level. Warnings do not fail.
 Examples:
   mdf-validate https://mdf-demo.bitcryptic.com
   mdf-validate --check-headers https://prooflines.org
+  mdf-validate --check-headers --max-probes 3 --delay 2000 https://prooflines.org
   mdf-validate --priced-url https://example.com/premium https://example.com
 `.trim());
 }
