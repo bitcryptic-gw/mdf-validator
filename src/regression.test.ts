@@ -247,6 +247,144 @@ test("#84: --priced-url returning 200 still fails", async () => {
   expect(out).toContain("payment gate not enforced");
 });
 
+// ---------------------------------------------------------------------------
+// Part B — #74: ordered free-content candidates
+// ---------------------------------------------------------------------------
+
+test("#74: first free entry is a .json feed, second is markdown -> clean, feed never requested", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt(
+      "- [Live feed]({{base}}/feed.json) — updated every 30 seconds\n- [Docs]({{base}}/docs)\n"
+    ),
+    "/feed.json": json({ live: true }),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  expect(out).not.toContain("failed");
+  expect(site.requests.map((r) => r.path)).not.toContain("/feed.json");
+});
+
+test("#74: entries titled/noted JSON or API move to the back, not dropped", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt(
+      "- [API guide]({{base}}/api-guide) — how to call it\n- [Docs]({{base}}/docs)\n"
+    ),
+    "/api-guide": md("# API guide\n"),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  const paths = site.requests.map((r) => r.path);
+  expect(paths).toContain("/docs");
+  expect(paths).not.toContain("/api-guide");
+});
+
+test("#74: first entry / serves HTML without Vary: Accept, next negotiates -> clean", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/)\n- [Docs]({{base}}/docs)\n"),
+    "/": html(),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  expect(out).not.toContain("failed");
+  const paths = site.requests.map((r) => r.path);
+  expect(paths).toContain("/");
+  expect(paths).toContain("/docs");
+});
+
+test("#74: HTML with Vary: Accept fails on Content-Type (claims negotiation)", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/)\n"),
+    "/": html(undefined, { Vary: "Accept" }),
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(1);
+  expect(out).toContain("claims to negotiate markdown");
+  expect(out).toContain("Vary: Accept");
+});
+
+test("#74: HTML with only Vary: Accept-Encoding falls through", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/)\n- [Docs]({{base}}/docs)\n"),
+    "/": html(undefined, { Vary: "Accept-Encoding" }),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  expect(out).not.toContain("claims to negotiate");
+});
+
+test("#74: markdown without X-MDF-Version still fails", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Docs]({{base}}/docs)\n"),
+    "/docs": { status: 200, contentType: "text/markdown; charset=utf-8", body: "# Docs\n" },
+  });
+  const { code, out } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(1);
+  expect(out).toContain("/docs x-mdf-version");
+  expect(out).toContain("missing");
+});
+
+test("#74: nothing negotiates -> exactly one warn, at most 3 attempts from 10 candidates", async () => {
+  const entries = Array.from({ length: 10 }, (_, i) => `- [Page ${i + 1}]({{base}}/p${i + 1})`).join("\n");
+  const routes: Routes = {
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt(entries + "\n"),
+  };
+  for (let i = 1; i <= 10; i++) routes[`/p${i}`] = html();
+  const site = startSite(routes);
+
+  const { code, out } = await runCli(site.base, ["--check-headers", "--json"]);
+  expect(code).toBe(0);
+  const parsed = JSON.parse(out);
+  expect(parsed.summary.warned).toBe(1);
+  expect(parsed.summary.failed).toBe(0);
+  const warnings = parsed.checks.filter((c: any) => !c.pass && c.level === "warn");
+  expect(warnings.length).toBe(1);
+  expect(warnings[0].message).toContain("couldn't confirm markdown negotiation");
+  expect(warnings[0].message).toContain("/p1");
+  expect(warnings[0].message).toContain("/p2");
+  expect(warnings[0].message).toContain("/p3");
+
+  const paths = site.requests.map((r) => r.path);
+  expect(paths).toContain("/p1");
+  expect(paths).toContain("/p2");
+  expect(paths).toContain("/p3");
+  expect(paths).not.toContain("/p4");
+});
+
+test("#74: --header reaches every free-content attempt", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/)\n- [Docs]({{base}}/docs)\n"),
+    "/": html(),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, [
+    "--check-headers",
+    "--header",
+    "X-Gate: preflight-v1",
+  ]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  const freeAttempts = site.requests.filter((r) => r.path === "/" || r.path === "/docs");
+  expect(freeAttempts.map((r) => r.path)).toEqual(["/", "/docs"]);
+  expect(freeAttempts.every((r) => r.gate === "preflight-v1")).toBe(true);
+  expect(site.requests.every((r) => r.gate === "preflight-v1")).toBe(true);
+});
+
 test("llmsNoteSaysPaid: tighter heuristic table", () => {
   const cases: Array<[string, boolean]> = [
     ["- [Home](https://example.com/docs) — now on x402 v2 with Lightning and USDC", false],

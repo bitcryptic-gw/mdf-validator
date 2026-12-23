@@ -17,7 +17,12 @@ import type { SpecMajor } from "./schemas.ts";
 import { discoverPricedUrls } from "./discovery.ts";
 import type { ProbeTarget } from "./discovery.ts";
 import { evaluate402Response } from "./evaluate.ts";
-import { DEFAULT_MAX_PROBES, parseLlmsEntries } from "./discovery.ts";
+import {
+  DEFAULT_MAX_PROBES,
+  isMetadataPath,
+  parseLlmsEntries,
+  stripUrlsAndLinkTargets,
+} from "./discovery.ts";
 import { USER_AGENT } from "./user-agent.ts";
 import { withRequestHeaders } from "./request.ts";
 import { extensionSignal, headerSignal, llmsSignal } from "./mdf-signal.ts";
@@ -25,6 +30,29 @@ import type { MdfSignal } from "./mdf-signal.ts";
 
 const REQUIRED_HEADERS = ["x-mdf-version"] as const;
 const EXPECTED_CONTENT_TYPE = "text/markdown";
+
+/** How many free-content candidates one run may try. */
+export const MAX_FREE_CANDIDATES = 3;
+
+const NON_PAGE_EXTENSIONS = new Set([
+  "json", "jsonl", "ndjson", "xml", "rss", "atom", "csv", "txt", "pdf", "zip",
+  "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "avif", "bmp", "tif", "tiff", "heic",
+  "mp3", "wav", "ogg", "oga", "m4a", "aac", "flac", "opus",
+  "mp4", "webm", "mov", "m4v", "avi", "mkv", "ogv", "3gp",
+]);
+
+function hasNonPageExtension(path: string): boolean {
+  const match = /\.([a-z0-9]+)$/i.exec(path);
+  return !!match && NON_PAGE_EXTENSIONS.has(match[1]!.toLowerCase());
+}
+
+/** Parse a Vary header as a case-insensitive token list; `*` is not `Accept`. */
+export function varyIncludesAccept(value: string | null): boolean {
+  if (!value) return false;
+  return value
+    .split(",")
+    .some((token) => token.trim().toLowerCase() === "accept");
+}
 
 export interface HeaderCheckOptions {
   /** Extra priced URLs from `--priced-url`. */
@@ -103,11 +131,9 @@ export async function checkHeaders(
   }
 
   // --- free-content header checks -----------------------------------------
-  const freeUrl =
-    llmsEntries.find((e) => isFreePath(new URL(e.url).pathname, mdfDoc))?.url ??
-    (isFreePath("/", mdfDoc) ? baseUrl + "/" : null);
+  const freeUrls = freeCandidates(baseUrl, llmsEntries, mdfDoc);
 
-  if (!freeUrl) {
+  if (freeUrls.length === 0) {
     results.push(
       warn(
         `${baseUrl} (headers check)`,
@@ -117,7 +143,15 @@ export async function checkHeaders(
       )
     );
   } else {
-    results.push(...(await probeFreeUrl(freeUrl, timeout, opts.signalSink)));
+    results.push(
+      ...(await probeFreeCandidates(
+        baseUrl,
+        freeUrls,
+        timeout,
+        opts.delayMs ?? 0,
+        opts.signalSink
+      ))
+    );
   }
 
   // --- 402 discovery + evaluation -----------------------------------------
@@ -176,50 +210,130 @@ export async function checkHeaders(
   return results;
 }
 
-async function probeFreeUrl(
-  url: string,
+/**
+ * Ordered free-content probe URLs: free /llms.txt entries (in file order),
+ * then `/` if it is free and not already listed. Metadata paths and non-page
+ * extensions are dropped; entries whose title/note says JSON or API move to
+ * the back rather than being dropped, because an "API guide" can be a page.
+ */
+function freeCandidates(
+  baseUrl: string,
+  llmsEntries: Array<{ url: string; line: string }>,
+  mdfDoc: Record<string, unknown> | null
+): string[] {
+  if (!mdfDoc) return [];
+  const listed = new Set<string>();
+  const entries: Array<{ url: string; deprioritized: boolean }> = [];
+
+  for (const entry of llmsEntries) {
+    let path: string;
+    try {
+      path = new URL(entry.url).pathname;
+    } catch {
+      continue;
+    }
+    listed.add(path);
+    if (!isFreePath(path, mdfDoc)) continue;
+    if (isMetadataPath(path) || hasNonPageExtension(path)) continue;
+    const text = stripUrlsAndLinkTargets(entry.line);
+    entries.push({ url: entry.url, deprioritized: /\b(?:JSON|API)\b/i.test(text) });
+  }
+
+  if (isFreePath("/", mdfDoc) && !listed.has("/")) {
+    entries.push({ url: `${baseUrl.replace(/\/+$/, "")}/`, deprioritized: false });
+  }
+
+  return [
+    ...entries.filter((e) => !e.deprioritized),
+    ...entries.filter((e) => e.deprioritized),
+  ].map((e) => e.url);
+}
+
+async function probeFreeCandidates(
+  baseUrl: string,
+  urls: string[],
   timeout: number,
+  gapMs: number,
   signalSink?: (signal: MdfSignal) => void
 ): Promise<ValidationResult[]> {
-  const out: ValidationResult[] = [];
-  let res: Response;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    res = await fetch(url, {
-      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
+  const attempts: Array<{ url: string; reason: string }> = [];
+  const limit = Math.min(urls.length, MAX_FREE_CANDIDATES);
+
+  for (let i = 0; i < limit; i++) {
+    if (i > 0 && gapMs > 0) await new Promise((r) => setTimeout(r, gapMs));
+    const url = urls[i]!;
+
+    let res: Response;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      res = await fetch(url, {
+        headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+    } catch (err: any) {
+      attempts.push({
+        url,
+        reason: err?.name === "AbortError" ? "timed out" : "network error",
+      });
+      continue;
+    }
+
+    const seen = headerSignal(res.headers, url);
+    if (seen) signalSink?.(seen);
+
+    if (res.status !== 200) {
+      attempts.push({ url, reason: `HTTP ${res.status}` });
+      continue;
+    }
+
+    const rawType = res.headers.get("content-type") ?? "";
+    const mediaType = rawType.split(";")[0]!.trim().toLowerCase();
+
+    if (mediaType === EXPECTED_CONTENT_TYPE) {
+      const out: ValidationResult[] = [pass(`${url} Content-Type`, "text/markdown ✓")];
+      for (const header of REQUIRED_HEADERS) {
+        const val = res.headers.get(header);
+        out.push(
+          val !== null
+            ? pass(`${url} ${header}`, val)
+            : fail(`${url} ${header}`, "missing")
+        );
+      }
+      return out;
+    }
+
+    if (mediaType === "text/html") {
+      if (varyIncludesAccept(res.headers.get("vary"))) {
+        return [
+          fail(
+            `${url} Content-Type`,
+            `claims to negotiate markdown (Vary: Accept) but served ${rawType || "text/html"}`
+          ),
+        ];
+      }
+      attempts.push({
+        url,
+        reason: "HTTP 200, text/html without Vary: Accept — no markdown variant for this URL",
+      });
+      continue;
+    }
+
+    attempts.push({
+      url,
+      reason: `HTTP 200, ${rawType || "(no content-type)"} — not a markdown page`,
     });
-    clearTimeout(timer);
-  } catch {
-    return [warn(`${url} (free content)`, "probe failed — header checks inconclusive")];
   }
 
-  if (res.status !== 200) {
-    return [warn(`${url} (free content)`, `returned HTTP ${res.status} — header checks inconclusive`)];
-  }
-
-  const seen = headerSignal(res.headers, url);
-  if (seen) signalSink?.(seen);
-
-  const contentType = res.headers.get("content-type") ?? "";
-  const hasMarkdownType = contentType.startsWith(EXPECTED_CONTENT_TYPE);
-  out.push(
-    hasMarkdownType
-      ? pass(`${url} Content-Type`, "text/markdown ✓")
-      : fail(`${url} Content-Type`, `expected text/markdown, got ${contentType || "(none)"}`)
-  );
-
-  for (const header of REQUIRED_HEADERS) {
-    const val = res.headers.get(header);
-    out.push(
-      val !== null
-        ? pass(`${url} ${header}`, val)
-        : fail(`${url} ${header}`, "missing")
-    );
-  }
-
-  return out;
+  return [
+    warn(
+      `${baseUrl} (free content)`,
+      `couldn't confirm markdown negotiation — tried ${attempts
+        .map((a) => `${a.url} (${a.reason})`)
+        .join("; ")}`
+    ),
+  ];
 }
 
 async function probePricedUrl(
