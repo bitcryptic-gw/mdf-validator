@@ -23,6 +23,7 @@ import type { ValidationResult } from "./result.ts";
 import { applyMdfSignals, dedupeSignals } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
 import { parseHeaderArg, setExtraHeaders, type ExtraHeader } from "./request.ts";
+import { DEFAULT_MAX_PROBES, MAX_PROBES_LIMIT } from "./discovery.ts";
 import { VERSION } from "./version.ts";
 
 export type { ValidationResult } from "./result.ts";
@@ -80,6 +81,8 @@ interface Args {
   paidResponse: string | null;
   mdfJson: string | null;
   delayMs: number;
+  maxProbes: number;
+  maxProbesExplicit: boolean;
   headers: ExtraHeader[];
 }
 
@@ -93,6 +96,8 @@ function parseArgs(args: string[]): Args {
     paidResponse: null,
     mdfJson: null,
     delayMs: 0,
+    maxProbes: DEFAULT_MAX_PROBES,
+    maxProbesExplicit: false,
     headers: [],
   };
 
@@ -150,6 +155,23 @@ function parseArgs(args: string[]): Args {
         process.exit(1);
       }
       out.delayMs = parsed;
+      continue;
+    }
+    if (arg === "--max-probes") {
+      const next = args[++i];
+      const message = `--max-probes must be a whole number from 1 to ${MAX_PROBES_LIMIT}`;
+      if (next === undefined || !/^\d+$/.test(next)) {
+        console.error(message);
+        process.exit(1);
+      }
+      const parsed = Number(next);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_PROBES_LIMIT) {
+        console.error(message);
+        process.exit(1);
+      }
+      out.maxProbes = parsed;
+      out.maxProbesExplicit = true;
+      out.checkHeaders = true;
       continue;
     }
     if (arg === "--timeout") {
@@ -221,6 +243,8 @@ async function main() {
     paidResponse,
     mdfJson,
     delayMs,
+    maxProbes,
+    maxProbesExplicit,
     headers,
   } = parseArgs(args);
 
@@ -260,6 +284,8 @@ async function main() {
         pricedUrls,
         mdfMajor: mdfResult.major,
         mdfDocValid: mdfResult.pass,
+        maxProbes,
+        maxProbesExplicit,
         delayMs,
         signalSink: (signal) => signals.push(signal),
       }))

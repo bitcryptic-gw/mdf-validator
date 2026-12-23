@@ -6,6 +6,7 @@
 
 import { test, expect, afterAll } from "bun:test";
 import { llmsNoteSaysPaid } from "./discovery.ts";
+import { checkHeaders } from "./headers.ts";
 
 const servers: Array<{ stop: (force?: boolean) => void }> = [];
 afterAll(() => servers.forEach((s) => s.stop(true)));
@@ -383,6 +384,121 @@ test("#74: --header reaches every free-content attempt", async () => {
   expect(freeAttempts.map((r) => r.path)).toEqual(["/", "/docs"]);
   expect(freeAttempts.every((r) => r.gate === "preflight-v1")).toBe(true);
   expect(site.requests.every((r) => r.gate === "preflight-v1")).toBe(true);
+});
+
+// ---------------------------------------------------------------------------
+// Part C — #70: --max-probes
+// ---------------------------------------------------------------------------
+
+test("#70: --max-probes rejects every invalid form with exit 1", async () => {
+  for (const args of [
+    ["--max-probes", "5abc", "https://example.invalid"],
+    ["--max-probes", "1.5", "https://example.invalid"],
+    ["--max-probes", "0", "https://example.invalid"],
+    ["--max-probes", "101", "https://example.invalid"],
+    ["--max-probes", "-1", "https://example.invalid"],
+    ["--max-probes", "abc", "https://example.invalid"],
+    ["--max-probes"],
+  ]) {
+    const { code, out } = await runCliRaw(args);
+    expect({ args, code }).toEqual({ args, code: 1 });
+    expect(out).toContain("--max-probes");
+    expect(out).toContain("whole number from 1 to 100");
+  }
+});
+
+test("#70: --max-probes caps 402 probes, keeps --priced-url first, and logs the cap at info", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/home)\n"),
+    "/home": md("# Home\n"),
+    "/.well-known/x402": json({
+      resources: [{ resource: "/a" }, { resource: "/b" }, { resource: "/c" }],
+    }),
+    "/paid": { status: 404, body: "not found" },
+    "/a": { status: 404, body: "not found" },
+    "/b": { status: 404, body: "not found" },
+    "/c": { status: 404, body: "not found" },
+  });
+  const { code, out } = await runCliRaw([
+    "--max-probes",
+    "2",
+    "--priced-url",
+    `${site.base}/paid`,
+    "--json",
+    site.base,
+  ]);
+  expect(code).toBe(0);
+  const parsed = JSON.parse(out);
+  const paths = site.requests.map((r) => r.path);
+  expect(paths).toContain("/paid");
+  expect(paths).toContain("/a");
+  expect(paths).not.toContain("/b");
+  expect(paths).not.toContain("/c");
+
+  const cap = parsed.checks.find(
+    (c: any) => c.label.includes("(402 discovery)") && c.message.includes("probing the first 2")
+  );
+  expect(cap).toBeDefined();
+  expect(cap.level).toBe("info");
+  expect(cap.pass).toBe(true);
+});
+
+test("#70: the cap warning stays a warning by default", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/home)\n"),
+    "/home": md("# Home\n"),
+    "/.well-known/x402": json({
+      resources: [{ resource: "/a" }, { resource: "/b" }, { resource: "/c" }],
+    }),
+    "/a": { status: 404, body: "not found" },
+    "/b": { status: 404, body: "not found" },
+    "/c": { status: 404, body: "not found" },
+  });
+  const results = await checkHeaders(site.base, JSON.parse((freeMdf().body ?? "{}").replaceAll("{{base}}", site.base)), 5000, {
+    mdfDocValid: true,
+    maxProbes: 2,
+  });
+  const cap = results.find(
+    (r) => r.label.includes("(402 discovery)") && r.message.includes("probing the first 2")
+  );
+  expect(cap?.level).toBe("warn");
+  expect(cap?.pass).toBe(false);
+});
+
+test("#70: --max-probes implies --check-headers", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Docs]({{base}}/docs)\n"),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCliRaw(["--max-probes", "1", site.base]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("warnings");
+  const paths = site.requests.map((r) => r.path);
+  expect(paths).toContain("/llms.txt");
+  expect(paths).toContain("/docs");
+});
+
+test("#70: --delay applies between free-content attempts too", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Home]({{base}}/)\n- [Docs]({{base}}/docs)\n"),
+    "/": html(),
+    "/docs": md("# Docs\n"),
+  });
+  const mdfDoc = JSON.parse((freeMdf().body ?? "{}").replaceAll("{{base}}", site.base));
+  const started = Date.now();
+  const results = await checkHeaders(site.base, mdfDoc, 5000, {
+    mdfDocValid: true,
+    delayMs: 150,
+    maxProbes: 1,
+  });
+  const elapsed = Date.now() - started;
+  expect(results.filter((r) => !r.pass && r.level === "error")).toEqual([]);
+  expect(site.requests.map((r) => r.path)).toEqual(expect.arrayContaining(["/", "/docs"]));
+  expect(elapsed).toBeGreaterThanOrEqual(120);
 });
 
 test("llmsNoteSaysPaid: tighter heuristic table", () => {
