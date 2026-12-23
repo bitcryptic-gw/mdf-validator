@@ -21,7 +21,7 @@ import { info, warn } from "./result.ts";
 import { matchesPath } from "./glob.ts";
 import { isPriced, priceEntryForPath } from "./mdf.ts";
 import { USER_AGENT } from "./user-agent.ts";
-import { withRequestHeaders } from "./request.ts";
+import { pacedFetch, withRequestHeaders } from "./request.ts";
 
 export interface ProbeTarget {
   url: string;
@@ -179,13 +179,11 @@ export function wellKnownUrls(baseUrl: string, doc: unknown): ProbeTarget[] {
 
 async function fetchJson(url: string, timeout: number): Promise<unknown | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(url, {
-      headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    const res = await pacedFetch(
+      url,
+      { headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }) },
+      timeout
+    );
     if (!res.ok) return null;
     return await res.json();
   } catch {

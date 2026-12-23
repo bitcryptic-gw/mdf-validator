@@ -23,7 +23,7 @@ type Routes = Record<string, RouteValue>;
 
 interface Site {
   base: string;
-  requests: Array<{ path: string; gate: string }>;
+  requests: Array<{ path: string; gate: string; startedAt: number }>;
 }
 
 const USDC_BASE_SEPOLIA = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
@@ -84,13 +84,17 @@ const pricedSection = {
 };
 
 function startSite(routes: Routes): Site {
-  const requests: Array<{ path: string; gate: string }> = [];
+  const requests: Array<{ path: string; gate: string; startedAt: number }> = [];
   let base = "";
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
-      requests.push({ path: url.pathname, gate: req.headers.get("x-gate") ?? "" });
+      requests.push({
+        path: url.pathname,
+        gate: req.headers.get("x-gate") ?? "",
+        startedAt: Date.now(),
+      });
       const route = routes[url.pathname];
       if (!route) return new Response("not found", { status: 404 });
       if (typeof route === "function") return route(req, base);
@@ -499,6 +503,129 @@ test("#70: --delay applies between free-content attempts too", async () => {
   expect(results.filter((r) => !r.pass && r.level === "error")).toEqual([]);
   expect(site.requests.map((r) => r.path)).toEqual(expect.arrayContaining(["/", "/docs"]));
   expect(elapsed).toBeGreaterThanOrEqual(120);
+});
+
+// ---------------------------------------------------------------------------
+// --delay: pace every consecutive request start in a run
+// ---------------------------------------------------------------------------
+
+function expectPaced(site: Site, minGap = 180): void {
+  const times = site.requests.map((r) => r.startedAt);
+  for (let i = 1; i < times.length; i++) {
+    const gap = times[i]! - times[i - 1]!;
+    expect(gap).toBeGreaterThanOrEqual(minGap);
+  }
+}
+
+test("--delay paces every consecutive request, with a /mdf.json", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Free]({{base}}/free)\n"),
+    "/free": md("# Free\n"),
+    "/.well-known/x402": json({
+      resources: [{ resource: "/paid1" }, { resource: "/paid2" }],
+    }),
+    "/paid1": { status: 404, body: "not found" },
+    "/paid2": { status: 404, body: "not found" },
+  });
+  const { code } = await runCli(site.base, ["--check-headers", "--delay", "200", "--max-probes", "2"]);
+  expect(code).toBe(0);
+  expect(site.requests.map((r) => r.path)).toEqual([
+    "/mdf.json",
+    "/llms.txt",
+    "/free",
+    "/.well-known/x402",
+    "/paid1",
+    "/paid2",
+  ]);
+  expectPaced(site);
+});
+
+test("--delay paces every consecutive request, without a /mdf.json", async () => {
+  const site = startSite({
+    "/mdf.json": { status: 404, body: "not found" },
+    "/llms.txt": txt("- [Home]({{base}}/)\n"),
+    "/": html(),
+    "/.well-known/x402": json({
+      resources: [{ resource: "/paid1" }, { resource: "/paid2" }],
+    }),
+    "/paid1": { status: 404, body: "not found" },
+    "/paid2": { status: 404, body: "not found" },
+  });
+  const { code } = await runCli(site.base, ["--check-headers", "--delay", "200", "--max-probes", "2"]);
+  expect(code).toBe(0);
+  expect(site.requests.map((r) => r.path)).toEqual([
+    "/mdf.json",
+    "/llms.txt",
+    "/",
+    "/.well-known/x402",
+    "/paid1",
+    "/paid2",
+  ]);
+  expectPaced(site);
+});
+
+test("--delay longer than --timeout does not cause timeouts", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Docs]({{base}}/docs)\n"),
+    "/docs": md("# Docs\n"),
+  });
+  const { code, out } = await runCli(site.base, [
+    "--check-headers",
+    "--delay",
+    "300",
+    "--timeout",
+    "150",
+  ]);
+  expect(code).toBe(0);
+  expect(out).not.toContain("timed out");
+  expect(out).not.toContain("failed");
+  expect(site.requests.map((r) => r.path)).toEqual([
+    "/mdf.json",
+    "/llms.txt",
+    "/docs",
+    "/.well-known/x402",
+  ]);
+  expectPaced(site, 280);
+});
+
+test("no --delay adds no wait, and checkHeaders delayMs does not leak", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Docs]({{base}}/docs)\n"),
+    "/docs": md("# Docs\n"),
+    "/.well-known/x402": json({ resources: [] }),
+  });
+  const mdfDoc = JSON.parse((freeMdf().body ?? "{}").replaceAll("{{base}}", site.base));
+
+  // Programmatic delayMs works.
+  site.requests.length = 0;
+  await checkHeaders(site.base, mdfDoc, 5000, { mdfDocValid: true, delayMs: 250, maxProbes: 1 });
+  expect(site.requests.map((r) => r.path)).toEqual(["/llms.txt", "/docs", "/.well-known/x402"]);
+  expectPaced(site, 230);
+
+  // A subsequent run without delayMs must not inherit the 250 ms pacer.
+  site.requests.length = 0;
+  const started = Date.now();
+  await checkHeaders(site.base, mdfDoc, 5000, { mdfDocValid: true, maxProbes: 1 });
+  const elapsed = Date.now() - started;
+  expect(elapsed).toBeLessThan(150);
+  const times = site.requests.map((r) => r.startedAt);
+  expect(times[times.length - 1]! - times[0]!).toBeLessThan(150);
+});
+
+test("no --delay on the CLI adds no wait", async () => {
+  const site = startSite({
+    "/mdf.json": freeMdf(),
+    "/llms.txt": txt("- [Docs]({{base}}/docs)\n"),
+    "/docs": md("# Docs\n"),
+  });
+  const { code } = await runCli(site.base, ["--check-headers"]);
+  expect(code).toBe(0);
+  const times = site.requests.map((r) => r.startedAt);
+  const span = times[times.length - 1]! - times[0]!;
+  expect(span).toBeLessThan(150);
 });
 
 test("llmsNoteSaysPaid: tighter heuristic table", () => {

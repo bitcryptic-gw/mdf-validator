@@ -1,16 +1,18 @@
 /**
- * request.ts — extra request headers, applied to every fetch the validator makes.
+ * request.ts — extra request headers and pacing, applied to every fetch the
+ * validator makes.
  *
  * Why a module-level set rather than another parameter: the validator fetches
  * from six places (the capability document, /llms.txt, the free-content probe,
  * every discovered 402, and the two discovery helpers). A caller that needs a
  * header on all of them — a staging gate that routes on one, for example —
  * would otherwise have to thread it through every signature, and a future call
- * site would silently miss it. One setter, one place to test.
+ * site would silently miss it. One setter, one place to test. The same applies
+ * to `--delay`: one shared pacer in `pacedFetch` covers every request in a run.
  *
- * `--header` is the CLI's only caller. Headers are merged *last*, so an operator
- * can override a default; overriding `Accept` changes what an MDF check sees,
- * which the README warns about.
+ * `--header` and `--delay` are the CLI's callers. Headers are merged *last*, so
+ * an operator can override a default; overriding `Accept` changes what an MDF
+ * check sees, which the README warns about.
  */
 
 export interface ExtraHeader {
@@ -75,4 +77,76 @@ export function withRequestHeaders(base: Record<string, string>): Record<string,
     }
   }
   return out;
+}
+
+let requestDelayMs = 0;
+let lastRequestStartedAt: number | null = null;
+
+interface RequestPacerState {
+  delayMs: number;
+  lastStartedAt: number | null;
+}
+
+function capturePacer(): RequestPacerState {
+  return { delayMs: requestDelayMs, lastStartedAt: lastRequestStartedAt };
+}
+
+function restorePacer(state: RequestPacerState): void {
+  requestDelayMs = state.delayMs;
+  lastRequestStartedAt = state.lastStartedAt;
+}
+
+/**
+ * Install the minimum gap between starts of consecutive requests, in
+ * milliseconds. Resets the previous-request clock so a new run's first request
+ * never waits on anything from an earlier one.
+ */
+export function setRequestDelay(ms: number): void {
+  requestDelayMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  lastRequestStartedAt = null;
+}
+
+/**
+ * Run `fn` with a scoped delay, restoring the previous pacer state afterwards.
+ * Used by programmatic `checkHeaders({ delayMs })` callers so state cannot leak
+ * into a later run or test.
+ */
+export async function withRequestDelay<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+  const previous = capturePacer();
+  setRequestDelay(ms);
+  try {
+    return await fn();
+  } finally {
+    restorePacer(previous);
+  }
+}
+
+async function waitForRequestSlot(): Promise<void> {
+  if (requestDelayMs > 0 && lastRequestStartedAt !== null) {
+    const wait = lastRequestStartedAt + requestDelayMs - Date.now();
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+  }
+  // Measure the next gap from this request's start, not from response
+  // completion: a slow response must not add extra waiting.
+  lastRequestStartedAt = Date.now();
+}
+
+/**
+ * The one fetch path for validator requests. Waits for the shared request
+ * slot *before* starting the abort timer, so a `--delay` longer than `--timeout`
+ * does not consume the timeout.
+ */
+export async function pacedFetch(
+  input: string | URL | Request,
+  init: RequestInit = {},
+  timeoutMs = 10000
+): Promise<Response> {
+  await waitForRequestSlot();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }

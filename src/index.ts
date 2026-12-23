@@ -22,7 +22,12 @@ import { formatText, formatJson } from "./output.ts";
 import type { ValidationResult } from "./result.ts";
 import { applyMdfSignals, dedupeSignals } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
-import { parseHeaderArg, setExtraHeaders, type ExtraHeader } from "./request.ts";
+import {
+  parseHeaderArg,
+  setExtraHeaders,
+  setRequestDelay,
+  type ExtraHeader,
+} from "./request.ts";
 import { DEFAULT_MAX_PROBES, MAX_PROBES_LIMIT } from "./discovery.ts";
 import { VERSION } from "./version.ts";
 
@@ -60,9 +65,11 @@ Options:
                          needs it on pages, /llms.txt, /mdf.json, discovery and
                          402 probes alike.
   --json                 Output results as JSON (for machine consumption)
-  --delay <ms>           Minimum gap between probes — free-content attempts
-                         and 402 probes (default: 0; use 2000 when probing
-                         someone else's site)
+  --delay <ms>           Minimum gap between the starts of any two consecutive
+                         requests in the run, including /mdf.json, /llms.txt,
+                         free-content attempts, discovery and 402 probes
+                         (default: 0; use 2000 when probing someone else's
+                         site)
   --timeout <ms>         Request timeout in milliseconds (default: 10000)
   --help                 Show this help message
   --version              Show version
@@ -259,8 +266,10 @@ async function main() {
     process.exit(1);
   }
 
-  // Before any fetch: every request the run makes carries these.
+  // Before any fetch: every request the run makes carries these, and --delay
+  // paces the start of every consecutive request in the run.
   setExtraHeaders(headers);
+  setRequestDelay(delayMs);
 
   let baseUrl: string;
   try {
@@ -291,7 +300,6 @@ async function main() {
         mdfDocValid: mdfResult.pass,
         maxProbes,
         maxProbesExplicit,
-        delayMs,
         signalSink: (signal) => signals.push(signal),
       }))
     );

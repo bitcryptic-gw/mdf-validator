@@ -24,7 +24,7 @@ import {
   stripUrlsAndLinkTargets,
 } from "./discovery.ts";
 import { USER_AGENT } from "./user-agent.ts";
-import { withRequestHeaders } from "./request.ts";
+import { pacedFetch, withRequestHeaders, withRequestDelay } from "./request.ts";
 import { extensionSignal, headerSignal, llmsSignal } from "./mdf-signal.ts";
 import type { MdfSignal } from "./mdf-signal.ts";
 
@@ -63,7 +63,7 @@ export interface HeaderCheckOptions {
   maxProbes?: number;
   /** True when the operator passed `--max-probes` explicitly. */
   maxProbesExplicit?: boolean;
-  /** Minimum gap between 402 probes, in milliseconds. Polite when probing someone else's site. */
+  /** Minimum gap between starts of consecutive requests, in milliseconds. */
   delayMs?: number;
   /**
    * Collected evidence that the target is an MDF site. The CLI uses it to
@@ -74,10 +74,11 @@ export interface HeaderCheckOptions {
 
 async function fetchText(url: string, timeout: number): Promise<string | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(url, { headers: withRequestHeaders({ "User-Agent": USER_AGENT }), signal: controller.signal });
-    clearTimeout(timer);
+    const res = await pacedFetch(
+      url,
+      { headers: withRequestHeaders({ "User-Agent": USER_AGENT }) },
+      timeout
+    );
     if (!res.ok) return null;
     return await res.text();
   } catch {
@@ -94,13 +95,11 @@ function isFreePath(path: string, mdfDoc: Record<string, unknown> | null): boole
 
 async function probeHeaderSignal(url: string, timeout: number): Promise<MdfSignal | null> {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(url, {
-      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    const res = await pacedFetch(
+      url,
+      { headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }) },
+      timeout
+    );
     return headerSignal(res.headers, url);
   } catch {
     return null;
@@ -112,6 +111,20 @@ export async function checkHeaders(
   mdfDoc: Record<string, unknown> | null,
   timeout: number,
   opts: HeaderCheckOptions = {}
+): Promise<ValidationResult[]> {
+  if (opts.delayMs !== undefined) {
+    return withRequestDelay(opts.delayMs, () =>
+      checkHeadersInner(baseUrl, mdfDoc, timeout, opts)
+    );
+  }
+  return checkHeadersInner(baseUrl, mdfDoc, timeout, opts);
+}
+
+async function checkHeadersInner(
+  baseUrl: string,
+  mdfDoc: Record<string, unknown> | null,
+  timeout: number,
+  opts: HeaderCheckOptions
 ): Promise<ValidationResult[]> {
   const results: ValidationResult[] = [];
   const mdfDocValid = opts.mdfDocValid ?? false;
@@ -144,13 +157,7 @@ export async function checkHeaders(
     );
   } else {
     results.push(
-      ...(await probeFreeCandidates(
-        baseUrl,
-        freeUrls,
-        timeout,
-        opts.delayMs ?? 0,
-        opts.signalSink
-      ))
+      ...(await probeFreeCandidates(baseUrl, freeUrls, timeout, opts.signalSink))
     );
   }
 
@@ -191,9 +198,7 @@ export async function checkHeaders(
       )
     );
 
-    const gap = opts.delayMs ?? 0;
-    for (const [i, target] of targets.entries()) {
-      if (i > 0 && gap > 0) await new Promise((r) => setTimeout(r, gap));
+    for (const target of targets) {
       results.push(
         ...(await probePricedUrl(
           target,
@@ -253,25 +258,21 @@ async function probeFreeCandidates(
   baseUrl: string,
   urls: string[],
   timeout: number,
-  gapMs: number,
   signalSink?: (signal: MdfSignal) => void
 ): Promise<ValidationResult[]> {
   const attempts: Array<{ url: string; reason: string }> = [];
   const limit = Math.min(urls.length, MAX_FREE_CANDIDATES);
 
   for (let i = 0; i < limit; i++) {
-    if (i > 0 && gapMs > 0) await new Promise((r) => setTimeout(r, gapMs));
     const url = urls[i]!;
 
     let res: Response;
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeout);
-      res = await fetch(url, {
-        headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
+      res = await pacedFetch(
+        url,
+        { headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }) },
+        timeout
+      );
     } catch (err: any) {
       attempts.push({
         url,
@@ -348,13 +349,11 @@ async function probePricedUrl(
 
   let res: Response;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    res = await fetch(target.url, {
-      headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    res = await pacedFetch(
+      target.url,
+      { headers: withRequestHeaders({ Accept: "text/markdown, text/html;q=0.9", "User-Agent": USER_AGENT }) },
+      timeout
+    );
   } catch (err: any) {
     return [
       warn(label, err?.name === "AbortError" ? "timed out — inconclusive" : "fetch failed — inconclusive"),

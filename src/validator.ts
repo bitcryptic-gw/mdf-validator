@@ -12,7 +12,7 @@ import { fail, pass, info, warn } from "./result.ts";
 import { specMajorOf, validateMdfDocumentFor, validate402For } from "./schemas.ts";
 import type { SpecMajor } from "./schemas.ts";
 import { USER_AGENT } from "./user-agent.ts";
-import { withRequestHeaders } from "./request.ts";
+import { pacedFetch, withRequestHeaders } from "./request.ts";
 import { readFileSync } from "node:fs";
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -62,13 +62,11 @@ export async function validateMdfJson(baseUrl: string, timeout: number): Promise
   let contentType: string;
   let xMdfVersion: string | undefined;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const res = await fetch(mdfUrl, {
-      headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+    const res = await pacedFetch(
+      mdfUrl,
+      { headers: withRequestHeaders({ Accept: "application/json", "User-Agent": USER_AGENT }) },
+      timeout
+    );
     status = res.status;
     contentType = res.headers.get("content-type") ?? "";
     xMdfVersion = res.headers.get("x-mdf-version") ?? undefined;

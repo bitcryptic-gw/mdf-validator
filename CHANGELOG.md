@@ -17,8 +17,11 @@
 - **`--max-probes <n>`** — cap 402 probes at a whole number from 1 to 100
   (default 10). `--priced-url` targets count towards the cap and come first.
   Implies `--check-headers`. An explicit cap reports a cut list at `info`; the
-  default cap stays a `warn`. `--delay` now also applies between free-content
-  attempts.
+  default cap stays a `warn`. `--delay` is now a minimum gap between the starts
+  of any two consecutive requests in a run — `/mdf.json`, `/llms.txt`, the root
+  signal request, each free-content attempt, `/.well-known/x402` and each 402
+  probe — measured from request start and applied before the abort timer, with
+  no wait before the first request.
 
 ### Fixed
 
