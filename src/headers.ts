@@ -30,7 +30,11 @@ export interface HeaderCheckOptions {
   /** Extra priced URLs from `--priced-url`. */
   pricedUrls?: string[];
   mdfMajor?: SpecMajor;
+  /** True when /mdf.json parsed and passed schema validation. */
+  mdfDocValid?: boolean;
   maxProbes?: number;
+  /** True when the operator passed `--max-probes` explicitly. */
+  maxProbesExplicit?: boolean;
   /** Minimum gap between 402 probes, in milliseconds. Polite when probing someone else's site. */
   delayMs?: number;
   /**
@@ -82,6 +86,7 @@ export async function checkHeaders(
   opts: HeaderCheckOptions = {}
 ): Promise<ValidationResult[]> {
   const results: ValidationResult[] = [];
+  const mdfDocValid = opts.mdfDocValid ?? false;
   const mdfMajor = opts.mdfMajor ?? specMajorOf(mdfDoc?.mdf_version);
   const llmsText = await fetchText(`${baseUrl}/llms.txt`, timeout);
   const llmsEntries = llmsText ? parseLlmsEntries(baseUrl, llmsText) : [];
@@ -119,10 +124,12 @@ export async function checkHeaders(
   const { targets, notes } = await discoverPricedUrls({
     baseUrl,
     mdfDoc,
+    mdfDocValid,
     llmsText,
     explicit: opts.pricedUrls ?? [],
     timeout,
     maxProbes: opts.maxProbes ?? DEFAULT_MAX_PROBES,
+    maxProbesExplicit: opts.maxProbesExplicit ?? false,
   });
   results.push(...notes);
 
@@ -153,7 +160,16 @@ export async function checkHeaders(
     const gap = opts.delayMs ?? 0;
     for (const [i, target] of targets.entries()) {
       if (i > 0 && gap > 0) await new Promise((r) => setTimeout(r, gap));
-      results.push(...(await probePricedUrl(target, timeout, mdfDoc, mdfMajor, opts.signalSink)));
+      results.push(
+        ...(await probePricedUrl(
+          target,
+          timeout,
+          mdfDoc,
+          mdfDocValid,
+          mdfMajor,
+          opts.signalSink
+        ))
+      );
     }
   }
 
@@ -210,6 +226,7 @@ async function probePricedUrl(
   target: ProbeTarget,
   timeout: number,
   mdfDoc: Record<string, unknown> | null,
+  mdfDocValid: boolean,
   mdfMajor: SpecMajor,
   signalSink?: (signal: MdfSignal) => void
 ): Promise<ValidationResult[]> {
@@ -231,14 +248,39 @@ async function probePricedUrl(
   }
 
   if (res.status !== 402) {
-    return res.status === 200
-      ? [
-          fail(
+    if (res.status !== 200) {
+      return [warn(label, `returned HTTP ${res.status}, not 402 — no offer to validate`)];
+    }
+    if (target.source === "/llms.txt note") {
+      return [
+        warn(
+          label,
+          "served content with HTTP 200 and no 402 — inferred from an /llms.txt note, not declared as priced"
+        ),
+      ];
+    }
+    if (target.source === "/.well-known/x402" && mdfDocValid && mdfDoc) {
+      let path: string | null = null;
+      try {
+        path = new URL(target.url).pathname;
+      } catch {
+        /* treat as not declared free */
+      }
+      if (path !== null && isFreePath(path, mdfDoc)) {
+        return [
+          warn(
             label,
-            "served content with HTTP 200 and no 402 — payment gate not enforced for a URL the site advertises as priced"
+            "served content with HTTP 200 and no 402 — /.well-known/x402 lists it as priced, but a valid /mdf.json declares it free (the two documents contradict each other)"
           ),
-        ]
-      : [warn(label, `returned HTTP ${res.status}, not 402 — no offer to validate`)];
+        ];
+      }
+    }
+    return [
+      fail(
+        label,
+        "served content with HTTP 200 and no 402 — payment gate not enforced for a URL the site advertises as priced"
+      ),
+    ];
   }
 
   const raw = await res.text();

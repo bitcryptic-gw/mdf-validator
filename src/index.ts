@@ -259,6 +259,7 @@ async function main() {
       ...(await checkHeaders(baseUrl, mdfResult.doc ?? null, timeout, {
         pricedUrls,
         mdfMajor: mdfResult.major,
+        mdfDocValid: mdfResult.pass,
         delayMs,
         signalSink: (signal) => signals.push(signal),
       }))
